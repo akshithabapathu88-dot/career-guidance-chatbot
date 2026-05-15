@@ -1,0 +1,181 @@
+import os
+import streamlit as st
+import chromadb
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.prompts import PromptTemplate
+from langchain_groq import ChatGroq
+from PyPDF2 import PdfReader
+
+# ------------------------------------------------------------------
+# 1 Setup API key and LLM
+
+os.environ["GROQ_API_KEY"] = ""
+
+llm = ChatGroq(
+    temperature=0,
+    model_name="llama-3.1-8b-instant"
+)
+
+# ------------------------------------------------------------------
+# 2 Vector Database
+
+client = chromadb.Client()
+collection = client.get_or_create_collection("career_knowledge_base")
+
+# ------------------------------------------------------------------
+# 3 PDF Reader
+
+def ingest_pdf(file):
+    reader = PdfReader(file)
+    text = ""
+
+    for page in reader.pages:
+        text += page.extract_text() + "\n"
+
+    return text
+
+# ------------------------------------------------------------------
+# ---------------- UI SETUP ----------------
+
+st.set_page_config(page_title="Career AI", page_icon="🚀", layout="wide")
+
+st.title("🚀 Career Guidance Chatbot")
+st.markdown("### Get personalized career advice using RAG + LLM")
+
+# Sidebar for uploads
+with st.sidebar:
+    st.header("📂 Upload Career Resources")
+    uploaded_files = st.file_uploader(
+        "Upload PDFs",
+        type=["pdf"],
+        accept_multiple_files=True
+    )
+
+# ------------------------------------------------------------------
+# 5 Ingest PDFs
+
+if uploaded_files:
+    with st.spinner("Processing PDFs..."):
+        for file in uploaded_files:
+
+            text = ingest_pdf(file)
+
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=200,
+                chunk_overlap=50
+            )
+
+            chunks = splitter.split_text(text)
+
+            collection.add(
+                documents=chunks,
+                ids=[f"{file.name}_{i}" for i in range(len(chunks))]
+            )
+
+    st.sidebar.success(f"{len(uploaded_files)} PDFs ingested successfully!")
+
+# ------------------------------------------------------------------
+# 6 User Query
+
+st.markdown("## 💬 Ask Your Career Question")
+user_query = st.text_input("Type your question here...")
+
+col1, col2 = st.columns([1, 3])
+
+with col1:
+    submit = st.button("🔍 Get Advice")
+
+# ------------------------------------------------------------------
+# 7 Query Processing
+
+if submit and user_query:
+
+    with st.spinner("Thinking... 🤖"):
+
+        # Vector search
+        vector_results = collection.query(
+            query_texts=user_query,
+            n_results=3
+        )
+
+        vector_docs = vector_results["documents"][0]
+
+        # -------------------------------------------------------------
+        # Keyword Search
+
+        keywords = user_query.lower().split()
+
+        keyword_docs = [
+            doc for doc in vector_docs
+            if any(keyword in doc.lower() for keyword in keywords)
+        ]
+
+        # -------------------------------------------------------------
+        # Hybrid Retrieval
+
+        hybrid_docs = list(set(vector_docs + keyword_docs))
+
+        # -------------------------------------------------------------
+        # Reranking using LLM
+
+        rerank_prompt = PromptTemplate.from_template(
+            """
+User Query:
+{query}
+
+Documents:
+{docs}
+
+Rank these documents from most relevant to least relevant for providing career advice.
+Return the ranked list.
+"""
+        )
+
+        rerank_chain = rerank_prompt | llm
+
+        reranked_output = rerank_chain.invoke({
+            "query": user_query,
+            "docs": hybrid_docs
+        })
+
+        # Top 3 docs
+        top_context = reranked_output.content.split("\n")[:3]
+
+        # -------------------------------------------------------------
+        # Final RAG Prompt
+
+        final_prompt = PromptTemplate.from_template(
+            """
+You are a career guidance AI assistant.
+
+Based on the following resources:
+{context}
+
+Provide a personalized roadmap including:
+- Skills to learn
+- Recommended companies
+- Steps to improve career readiness
+
+User Query:
+{query}
+"""
+        )
+
+        rag_chain = final_prompt | llm
+
+        career_advice = rag_chain.invoke({
+            "context": "\n".join(top_context),
+            "query": user_query
+        })
+
+    # -------------------------------------------------------------
+    # Output
+
+    st.markdown("## 📚 Top Retrieved Context")
+
+    for doc in top_context:
+        st.info(doc)
+
+    st.markdown("## 🎯 Personalized Career Advice")
+
+    st.success(career_advice.content)
